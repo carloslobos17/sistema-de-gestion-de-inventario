@@ -32,10 +32,40 @@ enum CashRegisterStatus {
   Closed
 }
 
-enum MovementType {
-  In
-  Out
-  Adjustment
+// Sentido de un movimiento de inventario
+enum InventoryDirection {
+  In // ingreso: suma existencia
+  Out // egreso: resta existencia
+}
+
+// Tipo de ítem de Hacienda (CAT-011). Lumen: GOODS, SERVICE, BOTH
+enum ItemType {
+  Goods // bien (producto físico): lleva existencia
+  Service // servicio (corte, flete): sin existencia ni lotes
+  Both // bien y servicio (ej. calentador con instalación)
+}
+
+// Acción registrada en la bitácora
+enum AuditAction {
+  Create
+  Update
+  Delete // borrado real (solo registros sin historial): data guarda la copia de lo borrado
+  Deactivate
+  Reactivate
+}
+
+// Tratamiento de IVA del producto. Lumen: TAXABLE, EXEMPT, NOT_SUBJECT.
+// En pantalla es la casilla "Exento de IVA" (Taxable / Exempt); NotSubject queda listo para cuando haga falta.
+enum TaxType {
+  Taxable // gravado con IVA 13 %
+  Exempt // exento
+  NotSubject // no sujeto
+}
+
+// Presentación de venta: máximo una de cada una por producto
+enum PresentationKind {
+  Main // presentación principal (ej. CAJAX30)
+  Detail // presentación al detalle (ej. CAPSULA)
 }
 
 enum TransactionType {
@@ -98,6 +128,7 @@ model Role {
 model User {
   id            Int      @id @default(autoincrement())
   role_id       Int
+  branch_id     Int // sucursal asignada: el backend la toma del token, nunca del body
   username      String   @unique @db.VarChar(100)
   first_name    String   @db.VarChar(100)
   last_name     String   @db.VarChar(100)
@@ -105,9 +136,13 @@ model User {
   is_active     Boolean  @default(true)
   created_at    DateTime @default(now())
 
-  role           Role           @relation(fields: [role_id], references: [id])
-  refresh_tokens RefreshToken[]
+  role                Role                @relation(fields: [role_id], references: [id])
+  branch              Branch              @relation(fields: [branch_id], references: [id], onDelete: Restrict)
+  refresh_tokens      RefreshToken[]
+  inventory_movements InventoryMovement[]
+  audit_logs          AuditLog[]
 
+  @@index([branch_id])
   @@index([is_active, created_at]) // listado paginado: filtra por estado, ordena por fecha
   @@map("users")
 }
@@ -137,6 +172,8 @@ model Category {
   name      String  @unique @db.VarChar(100)
   is_active Boolean @default(true)
 
+  products Product[]
+
   @@index([is_active, name]) // listado paginado y /options: filtra por estado, ordena por nombre
   @@map("categories")
 }
@@ -146,6 +183,8 @@ model Brand {
   name      String  @unique @db.VarChar(100)
   is_active Boolean @default(true)
 
+  products Product[]
+
   @@index([is_active, name]) // listado paginado y /options: filtra por estado, ordena por nombre
   @@map("brands")
 }
@@ -153,8 +192,11 @@ model Brand {
 // Catálogo fijo del Ministerio de Hacienda (CAT-014 "Unidad de Medida" del DTE).
 // No tiene CRUD: los datos se cargan en la migración. El id ES el código oficial de Hacienda.
 model UnitOfMeasure {
-  id   Int    @id // código de Hacienda (ej. 34 = Kilogramo, 59 = Unidad)
-  name String @unique @db.VarChar(50)
+  id              Int     @id // código de Hacienda (ej. 34 = Kilogramo, 59 = Unidad)
+  name            String  @unique @db.VarChar(50)
+  allows_decimals Boolean @default(false) // dato nuestro: Metro, Libra, Galón = true. El producto lo toma como valor inicial
+
+  presentations ProductPresentation[]
 
   @@map("units_of_measure")
 }
@@ -196,6 +238,7 @@ model District {
   municipality Municipality @relation(fields: [municipality_id], references: [id])
   suppliers    Supplier[]
   customers    Customer[]
+  branches     Branch[]
 
   @@unique([municipality_id, code])
   @@map("districts")
@@ -239,8 +282,9 @@ model Supplier {
   is_active              Boolean      @default(true)
   created_at             DateTime     @default(now())
 
-  district          District          @relation(fields: [district_id], references: [id])
-  economic_activity EconomicActivity? @relation(fields: [economic_activity_code], references: [code])
+  district            District            @relation(fields: [district_id], references: [id])
+  economic_activity   EconomicActivity?   @relation(fields: [economic_activity_code], references: [code])
+  inventory_movements InventoryMovement[] // devoluciones a este proveedor
 
   @@unique([document_type, document_number])
   @@index([is_active, name]) // listado paginado y /options
@@ -282,4 +326,257 @@ model Customer {
   @@index([email]) // búsqueda por correo
   @@fulltext([name, trade_name]) // búsqueda por nombre (por palabras)
   @@map("customers")
+}
+
+// ==========================================
+// SUCURSALES
+// ==========================================
+// Cada sucursal tiene su propio inventario, precios, lotes y movimientos.
+// Arranca con una sola: "Casa Matriz" (se carga con el seed).
+model Branch {
+  id                    Int      @id @default(autoincrement())
+  name                  String   @unique @db.VarChar(100)
+  mh_establishment_code String?  @unique @db.VarChar(4) // código de establecimiento que da Hacienda (ej. "M001"); lo pide Lumen al facturar
+  district_id           Int?
+  address               String?  @db.VarChar(255)
+  phone                 String?  @db.VarChar(50)
+  is_active             Boolean  @default(true)
+  created_at            DateTime @default(now())
+
+  district            District?           @relation(fields: [district_id], references: [id], onDelete: Restrict)
+  users               User[]
+  branch_products     BranchProduct[]
+  product_lots        ProductLot[]
+  inventory_movements InventoryMovement[]
+  audit_logs          AuditLog[]
+
+  @@map("branches")
+}
+
+// ==========================================
+// MÓDULO DE PRODUCTOS (catálogo único para toda la empresa)
+// ==========================================
+// QUÉ es el producto: igual en todas las sucursales.
+// Precios, existencia, costos, ubicación y ESTADO ACTIVO van por sucursal en branch_products.
+// Solo se borra si nunca tuvo movimientos (queda copia en audit_logs). Con historial: se desactiva por sucursal.
+model Product {
+  id              Int      @id @default(autoincrement())
+  code            String   @unique @db.VarChar(25) // código interno = "sku" de Lumen (máx. 25 de Hacienda). Vacío → PRD-000001 (prefijo reservado)
+  barcode         String?  @unique @db.VarChar(50) // uno solo para el producto (opcional)
+  name            String   @db.VarChar(200) // NO único: dos marcas pueden tener el mismo nombre
+  model           String?  @db.VarChar(100)
+  description     String?  @db.Text
+  application     String?  @db.Text // para qué sirve / uso
+  equivalences    String?  @db.Text // productos o repuestos equivalentes, como texto
+  item_type       ItemType @default(Goods)
+  category_id     Int
+  brand_id        Int? // = laboratorio en farmacia
+  tax_type        TaxType  @default(Taxable) // casilla "Exento de IVA": marcada = Exempt, sin marcar = Taxable
+  tracks_lots     Boolean  @default(false) // controla lotes (FEFO)
+  allows_decimals Boolean  @default(false) // vende fracciones (metro, libra); se precarga desde la unidad de la presentación base
+  created_at      DateTime @default(now())
+  updated_at      DateTime @updatedAt
+
+  category        Category                @relation(fields: [category_id], references: [id])
+  brand           Brand?                  @relation(fields: [brand_id], references: [id], onDelete: Restrict)
+  presentations   ProductPresentation[]
+  branch_products BranchProduct[]
+  lots            ProductLot[]
+  movement_items  InventoryMovementItem[]
+
+  @@index([name]) // orden por nombre en los listados
+  @@index([category_id])
+  @@index([brand_id])
+  @@fulltext([name, model, equivalences]) // búsqueda por palabras en nombre, modelo y equivalencias
+  @@map("products")
+}
+
+// Presentaciones de venta: principal (obligatoria) y al detalle (opcional). Máximo una de cada una.
+// La existencia se guarda SIEMPRE en la unidad base = la presentación al detalle si existe; si no, la principal.
+//   CAJAX30 + CAPSULA → principal: units_per_presentation = 30; detalle: 1
+//   Solo UNIDAD       → principal: units_per_presentation = 1
+model ProductPresentation {
+  id                     Int              @id @default(autoincrement())
+  product_id             Int
+  kind                   PresentationKind
+  name                   String           @db.VarChar(50) // nombre interno (ej. "CAJAX30", "CAPSULA")
+  unit_of_measure_id     Int // unidad de Hacienda CAT-014 que va en la factura (ej. 99 Otra, 59 Unidad)
+  units_per_presentation Decimal          @default(1) @db.Decimal(12, 3) // cuántas unidades base contiene
+  is_active              Boolean          @default(true) // desactivar el detalle sin perder el historial de ventas
+
+  product         Product                 @relation(fields: [product_id], references: [id])
+  unit_of_measure UnitOfMeasure           @relation(fields: [unit_of_measure_id], references: [id])
+  prices          BranchProductPrice[]
+  movement_items  InventoryMovementItem[]
+
+  @@unique([product_id, kind]) // máximo una principal y una al detalle por producto
+  @@index([unit_of_measure_id])
+  @@map("product_presentations")
+}
+
+// Cómo maneja cada sucursal el producto. Si no hay fila, el producto no se vende en esa sucursal.
+// La existencia y los costos están en UNIDAD BASE y solo los cambian los movimientos (kárdex).
+model BranchProduct {
+  id                 Int      @id @default(autoincrement())
+  branch_id          Int
+  product_id         Int
+  stock              Decimal  @default(0) @db.Decimal(14, 4) // existencia actual (unidad base). Nunca negativa (CHECK en la migración)
+  average_cost       Decimal  @default(0) @db.Decimal(14, 6) // costo promedio ponderado por unidad base, sin IVA
+  previous_cost      Decimal  @default(0) @db.Decimal(14, 6) // costo promedio antes de la última compra
+  last_purchase_cost Decimal? @db.Decimal(14, 6) // costo por unidad base en la última compra
+  min_stock          Decimal  @default(0) @db.Decimal(14, 4) // 0 = sin alerta
+  location           String?  @db.VarChar(100) // ubicación en estante de ESTA sucursal
+  is_active          Boolean  @default(true) // ÚNICO estado activo del producto: se vende o no en esta sucursal
+  created_at         DateTime @default(now())
+  updated_at         DateTime @updatedAt
+
+  branch  Branch               @relation(fields: [branch_id], references: [id])
+  product Product              @relation(fields: [product_id], references: [id])
+  prices  BranchProductPrice[]
+
+  @@unique([branch_id, product_id])
+  @@index([branch_id, is_active]) // listado de productos activos de la sucursal
+  @@index([product_id])
+  @@map("branch_products")
+}
+
+// Precios de una presentación en una sucursal. Se guarda el precio CON IVA
+// sin IVA y utilidad se calculan en pantalla.
+model BranchProductPrice {
+  id                       Int      @id @default(autoincrement())
+  branch_product_id        Int
+  presentation_id          Int
+  public_price             Decimal  @db.Decimal(12, 4) // precio público con IVA (obligatorio)
+  suggested_price          Decimal? @db.Decimal(12, 4) // precio sugerido con IVA (referencia; se puede usar para vender)
+  special_discount_percent Decimal  @default(0) @db.Decimal(5, 2) // % del precio especial sobre el público (ej. 7.50)
+  margin_percent           Decimal? @db.Decimal(7, 2) // margen que escribió el usuario para calcular el precio (solo referencia)
+  updated_at               DateTime @updatedAt
+
+  branch_product BranchProduct       @relation(fields: [branch_product_id], references: [id])
+  presentation   ProductPresentation @relation(fields: [presentation_id], references: [id])
+
+  @@unique([branch_product_id, presentation_id])
+  @@index([presentation_id])
+  @@map("branch_product_prices")
+}
+
+// Lotes por sucursal (solo productos con tracks_lots). Se venden por FEFO: primero el más próximo a vencer.
+// Un lote en 0 NO se borra: se oculta y queda para auditoría.
+// El proveedor NO va aquí: va en la compra (un mismo lote puede venir de dos proveedores).
+model ProductLot {
+  id               Int       @id @default(autoincrement())
+  branch_id        Int
+  product_id       Int
+  lot_number       String    @db.VarChar(50)
+  manufactured_at  DateTime? @db.Date
+  expires_at       DateTime? @db.Date // sin vencimiento → se usa el orden de llegada (FIFO)
+  initial_quantity Decimal   @db.Decimal(14, 4) // con cuánto entró (unidad base)
+  quantity         Decimal   @db.Decimal(14, 4) // lo que queda (unidad base). Nunca negativa (CHECK en la migración)
+  received_at      DateTime  @default(now())
+
+  branch         Branch                  @relation(fields: [branch_id], references: [id])
+  product        Product                 @relation(fields: [product_id], references: [id])
+  movement_items InventoryMovementItem[]
+
+  @@unique([branch_id, product_id, lot_number]) // un número de lote por producto y sucursal: mismo número → se suma (las fechas deben coincidir)
+  @@index([branch_id, product_id, expires_at]) // FEFO: lotes del producto ordenados por vencimiento
+  @@index([product_id])
+  @@map("product_lots")
+}
+
+// ==========================================
+// MOVIMIENTOS DE INVENTARIO (KÁRDEX)
+// ==========================================
+// Motivos fijos (se cargan con el seed). Cada uno define sus reglas.
+model InventoryReason {
+  id                Int                 @id // fijo
+  code              String              @unique @db.VarChar(40) // ej. "INITIAL_STOCK", "SUPPLIER_RETURN", "DAMAGE_WRITE_OFF"
+  name              String              @db.VarChar(100) // lo que ve el usuario
+  direction         InventoryDirection? // null = el usuario elige ingreso o egreso (ajuste, corrección)
+  requires_supplier Boolean             @default(false) // devolución a proveedor
+  requires_lot      Boolean             @default(false) // retiro por vencimiento o daño: se elige el lote
+  is_manual         Boolean             @default(true) // false = solo lo generan otros módulos (inventario inicial, compra, venta)
+
+  movements InventoryMovement[]
+
+  @@map("inventory_reasons")
+}
+
+// Cabecera de un movimiento: un formulario de "Nuevo movimiento" con varias líneas.
+model InventoryMovement {
+  id            Int                @id @default(autoincrement())
+  branch_id     Int
+  reason_id     Int
+  direction     InventoryDirection
+  movement_date DateTime           @db.Date // fecha que eligió el usuario
+  user_id       Int // quién registró
+  supplier_id   Int? // solo devoluciones a proveedor
+  comment       String?            @db.VarChar(500)
+  created_at    DateTime           @default(now()) // momento exacto (orden del kárdex)
+
+  branch   Branch                  @relation(fields: [branch_id], references: [id])
+  reason   InventoryReason         @relation(fields: [reason_id], references: [id])
+  user     User                    @relation(fields: [user_id], references: [id])
+  supplier Supplier?               @relation(fields: [supplier_id], references: [id], onDelete: Restrict)
+  items    InventoryMovementItem[]
+
+  @@index([branch_id, movement_date])
+  @@index([reason_id])
+  @@index([user_id])
+  @@index([supplier_id])
+  @@map("inventory_movements")
+}
+
+// Cada línea es una fila del kárdex.
+model InventoryMovementItem {
+  id                     Int     @id @default(autoincrement())
+  movement_id            Int
+  branch_id              Int // copia de la cabecera: el kárdex de un producto en una sucursal sale de un solo índice
+  product_id             Int
+  presentation_id        Int // en qué presentación se escribió (ej. cajas)
+  lot_id                 Int? // si el producto controla lotes
+  quantity               Decimal @db.Decimal(14, 4) // lo que escribió el usuario, en esa presentación (ej. 2 cajas)
+  units_per_presentation Decimal @db.Decimal(12, 3) // equivalencia usada en ese momento (ej. 1 caja = 30): congelada para auditoría
+  base_quantity          Decimal @db.Decimal(14, 4) // en unidad base y con signo: + ingreso, − egreso (ej. -60)
+  unit_cost              Decimal @db.Decimal(14, 6) // costo por unidad base en ese momento (valora el kárdex)
+  stock_after            Decimal @db.Decimal(14, 4) // existencia de la sucursal después de esta línea
+
+  movement     InventoryMovement   @relation(fields: [movement_id], references: [id])
+  product      Product             @relation(fields: [product_id], references: [id])
+  presentation ProductPresentation @relation(fields: [presentation_id], references: [id])
+  lot          ProductLot?         @relation(fields: [lot_id], references: [id], onDelete: Restrict)
+
+  @@index([branch_id, product_id, id]) // kárdex: producto en una sucursal, en orden
+  @@index([movement_id])
+  @@index([product_id])
+  @@index([presentation_id])
+  @@index([lot_id])
+  @@map("inventory_movement_items")
+}
+
+// ==========================================
+// BITÁCORA (auditoría)
+// ==========================================
+// Quién hizo qué y cuándo. Al borrar de verdad un registro (ej. un producto sin historial),
+// "data" guarda la copia completa de lo borrado: el registro desaparece, pero queda constancia.
+// Empieza con los productos y se irá usando en los demás módulos.
+model AuditLog {
+  id         Int         @id @default(autoincrement())
+  user_id    Int
+  branch_id  Int?
+  action     AuditAction
+  entity     String      @db.VarChar(50) // tabla afectada (ej. "products")
+  entity_id  Int // id del registro afectado (puede ya no existir si se borró)
+  summary    String      @db.VarChar(255) // texto legible (ej. "Eliminó el producto PRD-000123 Ibuprofeno 600 mg")
+  data       Json? // copia de los datos (en Delete: todo lo que se borró)
+  created_at DateTime    @default(now())
+
+  user   User    @relation(fields: [user_id], references: [id])
+  branch Branch? @relation(fields: [branch_id], references: [id], onDelete: Restrict)
+
+  @@index([entity, entity_id]) // historial de un registro
+  @@index([user_id, created_at]) // qué hizo un usuario
+  @@index([created_at]) // bitácora general por fecha
+  @@index([branch_id])
+  @@map("audit_logs")
 }

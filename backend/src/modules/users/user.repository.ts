@@ -77,9 +77,18 @@ export class UserRepository {
         return user !== null && user.id !== excludeId;
     }
 
+    // Por ahora todo usuario nuevo queda en la sucursal principal (la activa más antigua: Casa Matriz).
+    // Cuando haya varias sucursales, el formulario enviará la sucursal elegida.
     async create(data: CreateUserData): Promise<UserListed> {
+        const branch = await prisma.branch.findFirst({
+            where: { is_active: true },
+            orderBy: { id: 'asc' },
+            select: { id: true }
+        });
+        if (!branch) throw new Error('No hay ninguna sucursal activa para asignar al usuario');
+
         const row = await prisma.user.create({
-            data,
+            data: { ...data, branch_id: branch.id },
             select: USER_WITH_ROLE_SELECT
         });
 

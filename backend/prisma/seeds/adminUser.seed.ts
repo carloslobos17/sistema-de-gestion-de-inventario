@@ -27,13 +27,19 @@ export async function seedAdminUser(prisma: PrismaClient): Promise<void> {
         return;
     }
 
+    // La migración ya crea "Casa Matriz"; si por algo no existiera, se crea aquí para no dejar al admin sin sucursal
+    const branch =
+        (await prisma.branch.findFirst({ where: { is_active: true }, orderBy: { id: 'asc' }, select: { id: true } })) ??
+        (await prisma.branch.create({ data: { name: 'Casa Matriz' }, select: { id: true } }));
+
     await prisma.user.create({
         data: {
             username,
             first_name: 'Administrador',
             last_name: 'del Sistema',
             password_hash: await bcrypt.hash(password, SALT_ROUNDS),
-            role_id: ROLE_IDS.ADMIN
+            role_id: ROLE_IDS.ADMIN,
+            branch_id: branch.id
         }
     });
 
