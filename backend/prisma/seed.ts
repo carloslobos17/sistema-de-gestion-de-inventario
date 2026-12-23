@@ -9,6 +9,7 @@ import { seedLocations } from './seeds/locations.seed';
 import { seedEconomicActivities } from './seeds/economicActivities.seed';
 import { seedPaymentMethods } from './seeds/paymentMethods.seed';
 import { seedAdminUser } from './seeds/adminUser.seed';
+import { seedInventoryReasons } from './seeds/inventoryReasons.seed';
 
 const prisma = new PrismaClient();
 
@@ -31,6 +32,9 @@ async function main(): Promise<void> {
     await seedLocations(prisma);
     await seedEconomicActivities(prisma);
     await seedPaymentMethods(prisma);
+
+    // Catálogo propio de inventario
+    await seedInventoryReasons(prisma);
 
     // Primer usuario (va al final: necesita que exista el rol Administrador)
     await seedAdminUser(prisma);
